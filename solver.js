@@ -101,16 +101,39 @@ function cloneX(x, D) {
 }
 
 // ── Score compuesto para ordenar proveedores en greedy ───────────────────────
-// Combina 3 criterios normalizados con pesos configurables:
-//   α · (costo/unidad normalizado)
-//   β · (cap_utilizada/unidad normalizado)   ← novedad
+// Combina 4 criterios normalizados con pesos configurables:
+//   α · (costo neto/unidad normalizado)
+//   β · (cap_utilizada/unidad normalizado)
 //   γ · (admin_marginal normalizado)
+//   δ · (backorder evitado normalizado)
 //
-// Un score bajo = proveedor preferido.
-// α=0.5 β=0.35 γ=0.15 da prioridad a costo pero penaliza proveedores que
-// consumen mucha capacidad por unidad entregada.
-function supplierScores(k, z, capLeft, D, alpha = 0.5, beta = 0.35, gamma = 0.15) {
-  const { Sk, q, c, u, m, p } = D;
+// Un score bajo = proveedor preferido. El costo neto descuenta la penalización
+// de backorder que un lote ayuda a evitar; así, cuando v[k] es alto, el greedy
+// prefiere lotes/proveedores que reduzcan antes ese coste aunque sean más caros.
+function estimateAvoidedBackorderCost(k, z, extraReceipt, state, D) {
+  const { T, d, v } = D;
+  const startInv = state?.inventory ?? 0;
+  const startBo  = state?.backorder ?? 0;
+
+  const projectPenalty = (receipt) => {
+    let ik = startInv;
+    let bk = startBo;
+    let penalty = 0;
+    for (let zz = z; zz <= T; zz++) {
+      const rec = zz === z ? receipt : 0;
+      const net = ik - bk + rec - d[k][zz];
+      if (net >= 0) { ik = net; bk = 0; }
+      else { bk = -net; ik = 0; }
+      penalty += bk * v[k];
+    }
+    return penalty;
+  };
+
+  return Math.max(0, projectPenalty(0) - projectPenalty(extraReceipt));
+}
+
+function supplierScores(k, z, capLeft, D, alpha = 0.45, beta = 0.25, gamma = 0.10, delta = 0.20, state = null) {
+  const { Sk, q, c, u, m } = D;
   const capable = Sk[k].filter(g => q[g][k] > 0);
   if (capable.length === 0) return {};
 
@@ -125,6 +148,15 @@ function supplierScores(k, z, capLeft, D, alpha = 0.5, beta = 0.35, gamma = 0.15
     // Costo por unidad entregada
     const costPerUnit = ckg / qkg;
 
+    // Ahorro estimado de backorder por unidad si se agrega un lote ahora.
+    // Si no se pasa estado, se usa 0 para mantener compatibilidad con llamadas antiguas.
+    const avoidedBackorderPerUnit = state
+      ? estimateAvoidedBackorderCost(k, z, qkg, state, D) / qkg
+      : 0;
+
+    // Costo neto: comprar antes puede ser atractivo si evita backorders caros.
+    const netCostPerUnit = costPerUnit - avoidedBackorderPerUnit;
+
     // Capacidad consumida por unidad entregada (u/q).
     // Si ukg=0 el lote no consume capacidad → óptimo en este criterio.
     const capPerUnit = ukg / qkg;
@@ -137,12 +169,13 @@ function supplierScores(k, z, capLeft, D, alpha = 0.5, beta = 0.35, gamma = 0.15
     // Usamos una estimación simple: 1 lote como referencia.
     const adminPerLot = m[g];
 
-    raw[g] = { costPerUnit, capPerUnit, capFraction, adminPerLot };
+    raw[g] = { netCostPerUnit, capPerUnit, capFraction, adminPerLot, avoidedBackorderPerUnit };
   }
 
   // Normalizar cada criterio al rango [0, 1] sobre los proveedores capaces
   const normalize = (field) => {
     const vals = capable.map(g => raw[g][field]).filter(v => isFinite(v));
+    if (vals.length === 0) return () => 1;
     const min = Math.min(...vals);
     const max = Math.max(...vals);
     const range = max - min;
@@ -153,24 +186,43 @@ function supplierScores(k, z, capLeft, D, alpha = 0.5, beta = 0.35, gamma = 0.15
     };
   };
 
-  const normCost  = normalize('costPerUnit');
-  const normCap   = normalize('capPerUnit');
-  const normAdmin = normalize('adminPerLot');
+  const normNetCost = normalize('netCostPerUnit');
+  const normCap     = normalize('capPerUnit');
+  const normAdmin   = normalize('adminPerLot');
+  const normAvoided = normalize('avoidedBackorderPerUnit');
 
-  // Score compuesto: menor = mejor
+  // Score compuesto: menor = mejor. Para backorder invertimos la normalización:
+  // un mayor ahorro de backorder debe reducir el score.
   const scores = {};
   for (const g of capable) {
-    scores[g] = alpha * normCost(g) + beta * normCap(g) + gamma * normAdmin(g);
+    const backorderScore = 1 - normAvoided(g);
+    scores[g] = alpha * normNetCost(g) + beta * normCap(g) + gamma * normAdmin(g) + delta * backorderScore;
   }
   return scores;
 }
 
+function greedyTargetNeed(k, z, ik, bk, D) {
+  const { T, d, h, v } = D;
+  let target = bk + d[k][z] - ik;
+  if (target < 0) target = 0;
+
+  // Mirada hacia delante: si mantener una unidad hasta un período futuro es más
+  // barato que sufrir su backorder, intentamos cubrir esa demanda con capacidad
+  // actual. Esto es especialmente útil cuando v[k] es alto o la capacidad futura
+  // puede quedar corta.
+  for (let zz = z + 1; zz <= T; zz++) {
+    const holdingCostUntilPeriod = h[k] * (zz - z);
+    if (v[k] > holdingCostUntilPeriod) target += d[k][zz];
+    else break;
+  }
+  return target;
+}
 // ── Solución inicial greedy mejorada (cota superior inicial) ─────────────────
 // Estrategia multi-criterio por período: en cada z y k elige el proveedor con
-// mejor score compuesto (costo/unidad + cap_utilizada/unidad + admin),
+// mejor score compuesto (costo neto + cap_utilizada/unidad + admin + backorder),
 // recalculando el score dinámicamente según la capacidad que queda disponible.
 function greedySolution(D) {
-  const { W, S, T, d, i0, b0, q, c, u, p, Sk } = D;
+  const { W, S, T, d, i0, b0, q, c, u, p, Sk, v } = D;
 
   // Inicializar asignación
   const x = {};
@@ -196,21 +248,21 @@ function greedySolution(D) {
     // Los scores se recalculan por período porque la capacidad restante cambia.
     const scores = {};
     for (let k = 1; k <= W; k++) {
-      scores[k] = supplierScores(k, z, capLeft, D);
+      scores[k] = supplierScores(k, z, capLeft, D, 0.45, 0.25, 0.10, 0.20, { inventory: ik[k], backorder: bk[k] });
     }
 
-    // ── Paso 2: ordenar artículos por urgencia (mayor déficit relativo) ──────
-    // Artículos con más backorder acumulado se atienden primero.
+    // ── Paso 2: ordenar artículos por urgencia económica ───────────────────
+    // Artículos con mayor coste esperado de backorder se atienden primero.
     const artOrder = Array.from({ length: W }, (_, i) => i + 1)
         .sort((a, b) => {
-          const urgA = (d[a][z] + bk[a]) / (ik[a] + 1);
-          const urgB = (d[b][z] + bk[b]) / (ik[b] + 1);
+          const urgA = greedyTargetNeed(a, z, ik[a], bk[a], D) * v[a] / (ik[a] + 1);
+          const urgB = greedyTargetNeed(b, z, ik[b], bk[b], D) * v[b] / (ik[b] + 1);
           return urgB - urgA; // mayor urgencia primero
         });
 
     // ── Paso 3: asignar lotes ─────────────────────────────────────────────
     for (const k of artOrder) {
-      let need = d[k][z] + bk[k] - ik[k];
+      let need = greedyTargetNeed(k, z, ik[k], bk[k], D);
 
       if (need <= 0) {
         // Sin necesidad neta, actualizar inventario
@@ -257,25 +309,26 @@ function greedySolution(D) {
 }
 
 // ── Múltiples arranques greedy con pesos aleatorios (diversificación) ─────────
-// Genera varias soluciones greedy variando α, β, γ y devuelve la mejor factible.
-function multiStartGreedy(D, runs = 6) {
-  // Configuraciones de pesos (α=costo, β=cap, γ=admin)
+// Genera varias soluciones greedy variando α, β, γ, δ y devuelve la mejor factible.
+function multiStartGreedy(D, runs = 8) {
+  // Configuraciones de pesos (α=costo neto, β=cap, γ=admin, δ=backorder)
   const configs = [
-    [0.50, 0.35, 0.15],  // balanceado (default)
-    [0.80, 0.15, 0.05],  // fuerte énfasis en costo
-    [0.30, 0.60, 0.10],  // fuerte énfasis en capacidad
-    [0.40, 0.40, 0.20],  // costo-cap equilibrado
-    [0.60, 0.20, 0.20],  // costo prioritario, resto igual
-    [0.20, 0.70, 0.10],  // máximo énfasis capacidad
+    [0.45, 0.25, 0.10, 0.20],  // balanceado con backorder
+    [0.30, 0.20, 0.10, 0.40],  // fuerte énfasis en backorder
+    [0.55, 0.15, 0.10, 0.20],  // costo neto prioritario
+    [0.25, 0.45, 0.10, 0.20],  // capacidad prioritaria
+    [0.35, 0.20, 0.25, 0.20],  // mayor penalización administrativa
+    [0.20, 0.30, 0.10, 0.40],  // backorder + capacidad
+    [0.65, 0.10, 0.05, 0.20],  // compra barata, manteniendo backorder
+    [0.25, 0.15, 0.10, 0.50],  // máximo énfasis backorder
   ].slice(0, runs);
 
   let bestCost = Infinity;
   let bestX    = null;
   let bestEv   = null;
 
-  for (const [alpha, beta, gamma] of configs) {
-    // Inyectar pesos temporalmente en supplierScores vía closure
-    const xCandidate = greedyWithWeights(D, alpha, beta, gamma);
+  for (const [alpha, beta, gamma, delta] of configs) {
+    const xCandidate = greedyWithWeights(D, alpha, beta, gamma, delta);
     if (!feasible(xCandidate, D)) continue;
     const ev = evaluate(xCandidate, D);
     if (ev.total < bestCost) {
@@ -289,8 +342,8 @@ function multiStartGreedy(D, runs = 6) {
 }
 
 // ── Greedy parametrizable (usado por multiStartGreedy) ───────────────────────
-function greedyWithWeights(D, alpha, beta, gamma) {
-  const { W, S, T, d, i0, b0, q, u, p, Sk } = D;
+function greedyWithWeights(D, alpha, beta, gamma, delta) {
+  const { W, S, T, d, i0, b0, q, u, p, Sk, v } = D;
 
   const x = {};
   for (let k = 1; k <= W; k++) {
@@ -311,17 +364,17 @@ function greedyWithWeights(D, alpha, beta, gamma) {
   for (let z = 1; z <= T; z++) {
     const scores = {};
     for (let k = 1; k <= W; k++)
-      scores[k] = supplierScores(k, z, capLeft, D, alpha, beta, gamma);
+      scores[k] = supplierScores(k, z, capLeft, D, alpha, beta, gamma, delta, { inventory: ik[k], backorder: bk[k] });
 
     const artOrder = Array.from({ length: W }, (_, i) => i + 1)
         .sort((a, b) => {
-          const urgA = (d[a][z] + bk[a]) / (ik[a] + 1);
-          const urgB = (d[b][z] + bk[b]) / (ik[b] + 1);
+          const urgA = greedyTargetNeed(a, z, ik[a], bk[a], D) * v[a] / (ik[a] + 1);
+          const urgB = greedyTargetNeed(b, z, ik[b], bk[b], D) * v[b] / (ik[b] + 1);
           return urgB - urgA;
         });
 
     for (const k of artOrder) {
-      let need = d[k][z] + bk[k] - ik[k];
+      let need = greedyTargetNeed(k, z, ik[k], bk[k], D);
 
       if (need <= 0) {
         const net = ik[k] - bk[k] - d[k][z];
@@ -406,8 +459,8 @@ function branchAndBound(D, opts = {}) {
   let   bestX     = null;
   let   bestCosts = null;
 
-  // Solución inicial: multi-arranque greedy con diferentes pesos α,β,γ
-  const { x: x0, ev: ev0 } = multiStartGreedy(D, 6);
+  // Solución inicial: multi-arranque greedy con diferentes pesos α,β,γ,δ
+  const { x: x0, ev: ev0 } = multiStartGreedy(D, 8);
   if (x0 && ev0) {
     bestCost  = ev0.total;
     bestX     = cloneX(x0, D);
